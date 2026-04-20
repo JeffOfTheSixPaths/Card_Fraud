@@ -27,14 +27,16 @@ import json
 import os
 from pathlib import Path
 
-# Set random seeds for reproducibility
+# Set random seeds so repeated runs are easier to compare.
+# This does not make every GPU operation perfectly identical, but it helps a lot.
 SEED = 42
 np.random.seed(SEED)
 torch.manual_seed(SEED)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(SEED)
 
-# Deterministic behavior
+# Favor deterministic kernels over speed-oriented kernel selection.
+# Useful while iterating on model quality so metric changes are meaningful.
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
 
@@ -57,7 +59,8 @@ train_identity = pd.read_csv("train_identity.csv")
 print(f"Transaction shape: {train_transaction.shape}")
 print(f"Identity shape: {train_identity.shape}")
 
-# Merge on TransactionID
+# Keep all transaction rows and join identity columns when present.
+# Some transactions do not have identity records, so we keep a left join.
 print("\nMerging transaction and identity data...")
 train_data = train_transaction.merge(train_identity, on="TransactionID", how="left")
 print(f"Merged data shape: {train_data.shape}")
@@ -81,11 +84,11 @@ print("\n" + "=" * 70)
 print("STEP 2: Feature Engineering and Memory Optimization")
 print("=" * 70)
 
-# Define feature schema
+# Start with a broad schema from pandas dtypes and trim it down afterward.
 categorical_features = [col for col in train_data.columns if train_data[col].dtype == 'object']
 numerical_features = [col for col in train_data.columns if train_data[col].dtype in ['int64', 'float64']]
 
-# Remove target and ID columns
+# The label and row identifier are not model inputs.
 if 'isFraud' in numerical_features:
     numerical_features.remove('isFraud')
 if 'TransactionID' in numerical_features:
@@ -96,11 +99,13 @@ if 'TransactionID' in categorical_features:
 print(f"Categorical features ({len(categorical_features)}): {categorical_features[:5]}...")
 print(f"Numerical features ({len(numerical_features)}): {numerical_features[:5]}...")
 
-# Drop columns with excessive missing values
+# Drop columns that are likely to add noise or sparse memorization.
+# The threshold is intentionally simple and conservative for a baseline run.
 missing_threshold = 0.5
 cols_to_drop = [col for col in train_data.columns if train_data[col].isnull().mean() > missing_threshold]
 
-# Also drop very sparse categorical features
+# High-cardinality categoricals can explode embedding tables and overfit fast.
+# For this training script, cap them early to keep memory/training stable.
 for col in categorical_features:
     if col not in cols_to_drop and train_data[col].nunique() > 100:
         cols_to_drop.append(col)
@@ -118,7 +123,7 @@ numerical_features = [f for f in numerical_features if f not in cols_to_drop]
 print(f"Final categorical features: {len(categorical_features)}")
 print(f"Final numerical features: {len(numerical_features)}")
 
-# Memory optimization: downcast dtypes
+# Downcast numeric columns to shrink RAM usage without changing values semantically.
 def optimize_memory(df):
     for col in df.columns:
         if df[col].dtype == 'int64':
@@ -151,16 +156,19 @@ class PreprocessingPipeline:
         
     def fit(self, X):
         """Fit preprocessing on training data only"""
+        # Median imputation keeps the pipeline fast and robust to extreme values.
         X_num = X[self.numerical_features].copy()
         X_num = X_num.fillna(X_num.median())
         self.scaler.fit(X_num)
         
         for cat_col in self.categorical_features:
+            # Treat missing as an explicit category to preserve information.
             X_cat = X[cat_col].fillna("missing").astype(str)
             encoder = LabelEncoder()
             encoder.fit(X_cat)
             self.encoders[cat_col] = encoder
         
+        # Save a stable feature ordering so training and inference stay aligned.
         idx = 0
         for num_col in self.numerical_features:
             self.feature_to_index[num_col] = idx
@@ -175,12 +183,14 @@ class PreprocessingPipeline:
         """Transform data using fitted preprocessors"""
         X = X.copy()
         
+        # Apply the same numeric cleaning/scaling learned from the training split.
         X_num = X[self.numerical_features].copy()
         X_num = X_num.fillna(X_num.median())
         X_num_scaled = self.scaler.transform(X_num)
         
         X_cat_encoded = {}
         for cat_col in self.categorical_features:
+            # Convert to string first so mixed-type columns are handled consistently.
             X_cat = X[cat_col].fillna("missing").astype(str)
             encoded = self.encoders[cat_col].transform(X_cat)
             X_cat_encoded[cat_col] = encoded
@@ -190,7 +200,8 @@ class PreprocessingPipeline:
     def fit_transform(self, X):
         return self.fit(X).transform(X)
 
-# Time-aware split to avoid temporal leakage
+# Use chronological splitting, not random splitting.
+# Fraud patterns drift over time; this makes validation closer to real deployment.
 train_data_sorted = train_data.sort_values('TransactionDT').reset_index(drop=True)
 
 train_size = int(0.70 * len(train_data_sorted))
@@ -210,7 +221,7 @@ y_test = test_idx['isFraud'].values
 
 print(f"\nFraud rate - Train: {y_train.mean():.4f}, Val: {y_val.mean():.4f}, Test: {y_test.mean():.4f}")
 
-# Fit preprocessing only on train
+# Fit only on train to avoid leaking statistics from future periods.
 pipeline = PreprocessingPipeline(numerical_features, categorical_features)
 X_train_num, X_train_cat = pipeline.fit_transform(train_idx)
 X_val_num, X_val_cat = pipeline.transform(val_idx)
@@ -234,6 +245,8 @@ class_weights = class_weights / class_weights.sum() * len(class_weights)
 print(f"Class distribution - Non-fraud: {class_counts[0]}, Fraud: {class_counts[1]}")
 print(f"Class weights: {class_weights}")
 
+# Increase positive-class penalty in the BCE loss, then also rebalance batches.
+# Using both often helps in highly imbalanced fraud data.
 pos_weight = torch.tensor([class_weights[1] / class_weights[0]], device=device, dtype=torch.float32)
 print(f"Position weight (for BCEWithLogitsLoss): {pos_weight.item():.4f}")
 
@@ -258,6 +271,7 @@ class FraudDataset(Dataset):
         return len(self.y)
     
     def __getitem__(self, idx):
+        # Return a dict so the training step can address numeric/categorical tensors by name.
         return {
             'X_num': self.X_num[idx],
             'X_cat': {k: self.X_cat[k][idx] for k in self.cat_features},
@@ -274,15 +288,19 @@ class FTTransformer(nn.Module):
         self.num_categorical_features = num_categorical_features
         self.embed_dim = embed_dim
         
+        # Project all numeric features into one dense token.
         self.num_projection = nn.Linear(num_numerical_features, embed_dim)
         
+        # One embedding table per categorical field (with a small safety margin in vocab size).
         self.cat_embeddings = nn.ModuleDict({
             f"embed_{i}": nn.Embedding(card + 2, embed_dim)
             for i, (name, card) in enumerate(categorical_cardinalities.items())
         })
         
+        # Learnable [CLS]-style token used to summarize the row for classification.
         self.class_token = nn.Parameter(torch.randn(1, 1, embed_dim))
         
+        # Positional embeddings let the transformer distinguish token roles.
         total_features = 1 + num_categorical_features + 1
         self.pos_encoding = nn.Parameter(torch.randn(1, total_features, embed_dim))
         
@@ -305,9 +323,11 @@ class FTTransformer(nn.Module):
     def forward(self, X_num, X_cat):
         batch_size = X_num.shape[0]
         
+        # Numeric branch becomes a single token.
         num_tokens = self.num_projection(X_num)
         num_tokens = num_tokens.unsqueeze(1)
         
+        # Categorical branch becomes one token per categorical feature.
         cat_tokens = []
         for i, (name, tensor) in enumerate(X_cat.items()):
             embed = self.cat_embeddings[f"embed_{i}"](tensor)
@@ -317,6 +337,7 @@ class FTTransformer(nn.Module):
         
         class_token = self.class_token.expand(batch_size, -1, -1)
         
+        # Final sequence layout: [CLS] + [NUM] + [CAT_1 ... CAT_n]
         if cat_tokens.numel() > 0:
             x = torch.cat([class_token, num_tokens, cat_tokens], dim=1)
         else:
@@ -325,8 +346,10 @@ class FTTransformer(nn.Module):
         x = x + self.pos_encoding[:, :x.shape[1], :]
         x = self.dropout(x)
         
+        # Transformer mixes interactions across all feature tokens.
         x = self.transformer(x)
         
+        # Read out the class token only; this is the row representation.
         class_output = x[:, 0, :]
         
         logits = self.mlp_head(class_output)
@@ -367,6 +390,7 @@ val_loader = DataLoader(val_dataset, batch_size=512, shuffle=False, num_workers=
 optimizer = AdamW(model.parameters(), lr=1e-3, weight_decay=1e-5)
 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=20, eta_min=1e-5)
 
+# BCEWithLogitsLoss combines sigmoid + BCE in a numerically stable form.
 criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 scaler = GradScaler()
 
@@ -391,13 +415,16 @@ for epoch in range(num_epochs):
         X_cat = {k: v.to(device) for k, v in batch['X_cat'].items()}
         y = batch['y'].to(device)
         
+        # Clear stale gradients before each optimization step.
         optimizer.zero_grad()
         
+        # Mixed precision speeds up compatible GPUs and usually reduces memory use.
         with autocast():
             logits = model(X_num, X_cat)
             loss = criterion(logits, y)
         
         scaler.scale(loss).backward()
+        # Clip gradients to keep occasional unstable batches from exploding.
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         scaler.step(optimizer)
         scaler.update()
@@ -435,7 +462,8 @@ for epoch in range(num_epochs):
     history['val_loss'].append(avg_val_loss)
     history['val_auc'].append(val_auc)
     
-    # Early stopping
+    # Track validation AUC and keep the best checkpoint.
+    # AUC is threshold-independent, so it is a strong signal during training.
     if val_auc > best_val_auc:
         best_val_auc = val_auc
         patience_counter = 0
@@ -473,6 +501,7 @@ def evaluate_model(model, data_loader, threshold=0.5):
             
             logits = model(X_num, X_cat)
             probs = torch.sigmoid(logits).cpu().numpy().ravel()
+            # Threshold turns probabilities into operational yes/no fraud decisions.
             preds = (probs >= threshold).astype(int)
             
             all_preds.extend(preds)
@@ -500,7 +529,8 @@ def evaluate_model(model, data_loader, threshold=0.5):
         'labels': all_labels
     }
 
-# Find optimal threshold
+# Tune the decision threshold on validation data instead of assuming 0.50.
+# For fraud, business goals often prefer a precision/recall trade-off.
 print("Finding optimal decision threshold...")
 val_results = evaluate_model(model, val_loader, threshold=0.5)
 print(f"\nValidation Performance (default threshold=0.5):")
@@ -573,7 +603,7 @@ with open(pipeline_save_path, 'wb') as f:
     pickle.dump(pipeline, f)
 print(f"✓ Preprocessing pipeline saved to {pipeline_save_path}")
 
-# Save metadata
+# Save enough metadata to reproduce inference-time preprocessing and model setup.
 metadata = {
     'numerical_features': numerical_features,
     'categorical_features': categorical_features,
@@ -603,7 +633,7 @@ with open(metadata_save_path, 'w') as f:
     json.dump(metadata, f, indent=2)
 print(f"✓ Inference metadata saved to {metadata_save_path}")
 
-# Save encoder mappings
+# Persist encoder class lists for transparent category-to-index mapping at inference.
 encoder_mappings = {}
 for cat_col, encoder in pipeline.encoders.items():
     encoder_mappings[cat_col] = {
