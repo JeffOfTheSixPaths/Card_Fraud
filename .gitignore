@@ -1,0 +1,6 @@
+/fraud_venv
+/models
+/test_identity.csv
+/test_transaction.csv
+/train_identity.csv
+/train_transaction.csv
